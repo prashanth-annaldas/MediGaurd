@@ -119,15 +119,16 @@ export default function DoctorPrescription() {
 
             // Handle follow-up if specified
             if (followUpDays) {
-                await fetch(`${API_URL}/api/appointments/${appointmentId}/follow-up?days=${followUpDays}&notes=${notes}`, {
+                await fetch(`${API_URL}/api/appointments/${appointmentId}/follow-up?days=${followUpDays}&notes=${encodeURIComponent(notes)}`, {
                     method: 'POST',
                     headers: { 'Authorization': `Bearer ${token}` }
                 });
+            } else {
+                // Close consultation automatically
+                await handleUpdateStatus('FINISHED');
             }
 
             setMessage({ type: 'success', text: 'Prescription saved successfully!' });
-            // Close consultation automatically
-            handleUpdateStatus('FINISHED');
 
             setTimeout(() => navigate('/doctor/appointments'), 2000);
         } catch (err) {

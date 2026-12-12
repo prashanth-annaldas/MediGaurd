@@ -10,10 +10,15 @@ SQLALCHEMY_DATABASE_URL = os.getenv(
     "sqlite:///./medguard.db"  # fallback for local dev
 )
 
-# Render gives "postgres://…" but SQLAlchemy requires "postgresql://…"
+# Render gives "postgres://…" and SQLAlchemy 2.1+ defaults "postgresql://" to psycopg3,
+# while requirements.txt installs psycopg2-binary. Force the psycopg2 driver explicitly.
 if SQLALCHEMY_DATABASE_URL.startswith("postgres://"):
     SQLALCHEMY_DATABASE_URL = SQLALCHEMY_DATABASE_URL.replace(
-        "postgres://", "postgresql://", 1
+        "postgres://", "postgresql+psycopg2://", 1
+    )
+elif SQLALCHEMY_DATABASE_URL.startswith("postgresql://"):
+    SQLALCHEMY_DATABASE_URL = SQLALCHEMY_DATABASE_URL.replace(
+        "postgresql://", "postgresql+psycopg2://", 1
     )
 
 # check_same_thread is only needed for SQLite

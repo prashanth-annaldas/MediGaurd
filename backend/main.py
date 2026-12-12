@@ -9,12 +9,15 @@ import math
 import random
 import datetime
 import json
+import re
+import httpx
 import joblib
 import pandas as pd
 import traceback
 from typing import Optional, List
 from fastapi import FastAPI, HTTPException, Depends, File, Form, UploadFile, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
@@ -89,10 +92,10 @@ async def predict(data: SymptomInput):
     if not data.symptoms or len(data.symptoms) == 0:
         return {"prediction": "Please provide valid symptoms."}
 
-    # Use Gemini API for prediction
+    # Use AI API (Groq / Gemini) for prediction
     try:
-        if not GEMINI_AVAILABLE or not gemini_model:
-            raise HTTPException(status_code=503, detail="Gemini AI is not available. Please check API key.")
+        if not AI_AVAILABLE:
+            raise HTTPException(status_code=503, detail="AI service is not available. Please check API key.")
 
         symptoms_str = ", ".join(data.symptoms)
         prompt = (
@@ -106,15 +109,12 @@ async def predict(data: SymptomInput):
             "5. Examples: 'Common Cold', 'Malaria', 'Diabetes Type 2'."
         )
 
-        response = gemini_model.generate_content(prompt)
-        prediction_text = response.text.strip()
+        prediction_text, _ = await generate_ai_text([{"role": "user", "content": prompt}], temperature=0.1)
+        prediction_text = prediction_text.strip()
         
         # Robust cleanup to ensure ONLY the disease name is returned
-        # Remove markdown bold/italic if present
         prediction_text = prediction_text.replace("**", "").replace("*", "").replace("`", "")
-        # Take only the first line if multiple were returned
         prediction_text = prediction_text.split("\n")[0].strip()
-        # Remove trailing punctuation if it's just a dot
         if prediction_text.endswith("."):
             prediction_text = prediction_text[:-1]
         
@@ -124,8 +124,7 @@ async def predict(data: SymptomInput):
         raise
     except Exception as e:
         error_msg = traceback.format_exc()
-        print(f"DEBUG: Gemini prediction error:\n{error_msg}")
-        # Final fallback to a generic message if even Gemini fails
+        print(f"DEBUG: AI prediction error:\n{error_msg}")
         raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}\n{error_msg}")
 
 # Seed demo users on startup
@@ -207,51 +206,92 @@ async def log_requests(request, call_next):
     print(f"DEBUG: Response status: {response.status_code}")
     return response
 
-# ─── Gemini Setup ────────────────────────────────────────────────────────────
-try:
-    import google.generativeai as genai
-    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-    if GEMINI_API_KEY and not GEMINI_API_KEY.startswith("your_"):
+# ─── AI Setup (Groq primary, Gemini fallback) ────────────────────────────────
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+# Support placing a Groq key (gsk_...) in GEMINI_API_KEY as well
+if (not GROQ_API_KEY or GROQ_API_KEY.startswith("your_")) and GEMINI_API_KEY and GEMINI_API_KEY.startswith("gsk_"):
+    GROQ_API_KEY = GEMINI_API_KEY
+
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+AI_PROVIDER = None
+AI_AVAILABLE = False
+GEMINI_AVAILABLE = False
+gemini_model = None
+
+if GROQ_API_KEY and not GROQ_API_KEY.startswith("your_"):
+    AI_PROVIDER = "groq"
+    AI_AVAILABLE = True
+    print(f"🤖 MedGuard AI: Groq model {GROQ_MODEL} ready.")
+elif GEMINI_API_KEY and not GEMINI_API_KEY.startswith("your_") and not GEMINI_API_KEY.startswith("gsk_"):
+    try:
+        import google.generativeai as genai
         genai.configure(api_key=GEMINI_API_KEY)
-        
-        # Dynamically discover supported models instead of hardcoding
-        gemini_model = None
+        available_models = [m.name for m in genai.list_models() if "generateContent" in m.supported_generation_methods]
+        preferred_order = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-pro"]
         m_name = None
-        try:
-            # We want to use models that support generateContent
-            available_models = [m.name for m in genai.list_models() if 'generateContent' in m.supported_generation_methods]
-            preferred_order = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-pro"]
-            
-            for pref in preferred_order:
-                for am in available_models:
-                    if pref in am:
-                        m_name = am
-                        break
-                if m_name:
+        for pref in preferred_order:
+            for am in available_models:
+                if pref in am:
+                    m_name = am
                     break
-            
-            # Fallback if no preferred models are available
-            if not m_name and available_models:
-                m_name = available_models[0]
-                
             if m_name:
-                # Basic initialization - skipping ping check to avoid eating quota at startup
-                gemini_model = genai.GenerativeModel(m_name)
-                print(f"🤖 MedGuard AI: Gemini model {m_name} ready.")
-            else:
-                print("⚠️ MedGuard AI: No models supporting 'generateContent' were found.")
-                
-        except Exception as e:
-            print(f"DEBUG: Model dynamic discovery/initialization failure: {e}")
-            gemini_model = None
-            
-        GEMINI_AVAILABLE = gemini_model is not None
-    else:
-        GEMINI_AVAILABLE = False
-        print("⚠️ MedGuard AI: Gemini API key not found or invalid. Running in demo mode.")
-except Exception as e:
-    print(f"⚠️ MedGuard AI: Gemini setup failed: {e}")
-    GEMINI_AVAILABLE = False
+                break
+        if not m_name and available_models:
+            m_name = available_models[0]
+        if m_name:
+            gemini_model = genai.GenerativeModel(m_name)
+            GEMINI_AVAILABLE = True
+            AI_PROVIDER = "gemini"
+            AI_AVAILABLE = True
+            print(f"🤖 MedGuard AI: Gemini model {m_name} ready.")
+        else:
+            print("⚠️ MedGuard AI: No Gemini models supporting 'generateContent' were found.")
+    except Exception as e:
+        print(f"⚠️ MedGuard AI: Gemini setup failed: {e}")
+else:
+    print("⚠️ MedGuard AI: No valid GROQ_API_KEY or GEMINI_API_KEY found. Running in demo mode.")
+
+
+async def generate_ai_text(messages: list[dict], temperature: float = 0.3) -> tuple[str, str]:
+    """Call the configured AI provider (Groq or Gemini) and return (text, model_name)."""
+    if AI_PROVIDER == "groq":
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": GROQ_MODEL,
+                    "messages": messages,
+                    "temperature": temperature,
+                },
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"Groq API error {resp.status_code}: {resp.text}")
+            data = resp.json()
+            text_out = data["choices"][0]["message"]["content"]
+            return text_out, GROQ_MODEL
+
+    if AI_PROVIDER == "gemini" and gemini_model is not None:
+        contents = []
+        system_parts = [m["content"] for m in messages if m["role"] == "system"]
+        system_prefix = ("\n\n".join(system_parts) + "\n\n") if system_parts else ""
+        non_system = [m for m in messages if m["role"] != "system"]
+        for i, m in enumerate(non_system):
+            role = "user" if m["role"] == "user" else "model"
+            content = (system_prefix + m["content"]) if (i == 0 and role == "user" and system_prefix) else m["content"]
+            contents.append({"role": role, "parts": [content]})
+        response = gemini_model.generate_content(contents)
+        m_name = getattr(gemini_model, "model_name", "gemini-2.5-flash")
+        if isinstance(m_name, str) and m_name.startswith("models/"):
+            m_name = m_name.replace("models/", "", 1)
+        return response.text, m_name
+
+    raise ValueError("No AI provider configured")
 
 # ─── Data Simulation ─────────────────────────────────────────────────────────
 
@@ -1160,13 +1200,12 @@ Interaction Style:
 
 @app.post("/api/gemini/chat")
 async def gemini_chat(req: ChatRequest):
-    """Proxy chat to Gemini with hospital context injected."""
-    # Determine role from context
+    """Proxy chat to AI provider (Groq/Gemini) with hospital context injected."""
     ctx = req.context or {}
     user_role = ctx.get("role", "ADMIN")
     is_user_mode = user_role in ["USER", "DOCTOR"] or ctx.get("mode") == "medicine_assistant"
 
-    if not GEMINI_AVAILABLE or gemini_model is None:
+    if not AI_AVAILABLE:
         lowered = req.message.lower().strip()
         if lowered in ["hi", "hello", "hey", "hi there"]:
             if is_user_mode:
@@ -1175,7 +1214,7 @@ async def gemini_chat(req: ChatRequest):
                     "model": "demo_mode"
                 }
             return {
-                "response": "👋 Hello! I'm MedGuard AI, currently running in **Demo Mode** because no valid API key was detected in the backend. I can provide simulated advice, but to see real analysis of your hospital data, please configure a `GEMINI_API_KEY` in `backend/.env`. How can I help you today?",
+                "response": "👋 Hello! I'm MedGuard AI, currently running in **Demo Mode** because no valid API key was detected in the backend. I can provide simulated advice, but to see real analysis of your hospital data, please configure a `GROQ_API_KEY` in `backend/.env`. How can I help you today?",
                 "model": "demo_mode"
             }
         
@@ -1183,7 +1222,7 @@ async def gemini_chat(req: ChatRequest):
             return {
                 "response": (
                     "⚠️ Medicine Assistant is currently in Demo Mode. To enable full AI capabilities, "
-                    "please ensure a valid GEMINI_API_KEY is configured in your backend/.env file.\n\n"
+                    "please ensure a valid GROQ_API_KEY is configured in your backend/.env file.\n\n"
                     "**Demo Response:** Here's general guidance:\n"
                     "• Always read the medicine label for dosage and frequency\n"
                     "• Take medicines at the same time each day for best results\n"
@@ -1196,8 +1235,8 @@ async def gemini_chat(req: ChatRequest):
 
         return {
             "response": (
-                "⚠️ Gemini AI is currently in Demo Mode. To enable full AI capabilities, "
-                "please ensure a valid GEMINI_API_KEY is configured in your backend/.env file.\n\n"
+                "⚠️ MedGuard AI is currently in Demo Mode. To enable full AI capabilities, "
+                "please ensure a valid GROQ_API_KEY is configured in your backend/.env file.\n\n"
                 "**Demo Response:** Based on current data, I recommend:\n"
                 "• Prioritize ICU capacity expansion — breach predicted in 18.4 hours\n"
                 "• Contact oxygen supplier immediately — supply at 62%, falling\n"
@@ -1211,53 +1250,35 @@ async def gemini_chat(req: ChatRequest):
     if ctx and not is_user_mode:
         context_str = f"Current Hospital Resource Status for Context:\n{json.dumps(ctx, indent=2)}"
 
-    # Choose the correct system prompt based on role
     system_prompt = USER_SYSTEM_CONTEXT if is_user_mode else SYSTEM_CONTEXT
 
     try:
-        if gemini_model is None:
-             raise ValueError("Gemini model not initialized")
-        
-        # Format conversation history
-        contents = []
+        messages = [{"role": "system", "content": f"{system_prompt}\n\n{context_str}".strip()}]
         if req.history:
             for entry in req.history:
-                # Gemini expects "user" and "model" roles
-                role = "user" if entry["role"] == "user" else "model"
-                contents.append({"role": role, "parts": [entry["content"]]})
-        
-        # Inject system context into the latest message
-        full_prompt = f"{system_prompt}\n\n{context_str}\n\nUser Message: {req.message}"
-        contents.append({"role": "user", "parts": [full_prompt]})
-        
-        # We use generate_content with the full history array instead of start_chat
-        # to bypass createChatSession API mismatches
-        response = gemini_model.generate_content(contents)
-        
-        # Accessing model name safely
-        m_name = getattr(gemini_model, "model_name", "gemini-2.5-flash")
-        if isinstance(m_name, str) and m_name.startswith("models/"):
-            m_name = m_name.replace("models/", "", 1)
-            
-        return {"response": response.text, "model": m_name}
+                role = "user" if entry["role"] == "user" else "assistant"
+                messages.append({"role": role, "content": entry["content"]})
+        messages.append({"role": "user", "content": req.message})
+
+        text_resp, m_name = await generate_ai_text(messages, temperature=0.5)
+        return {"response": text_resp, "model": m_name}
     except Exception as e:
         error_msg = str(e)
-        print(f"DEBUG: Gemini API error: {error_msg}")
+        print(f"DEBUG: AI API error: {error_msg}")
         
-        # If it's an API key or quota issue, we can inform the user specifically
-        if "API_KEY_INVALID" in error_msg or "403" in error_msg:
+        if "API_KEY_INVALID" in error_msg or "401" in error_msg or "403" in error_msg or "invalid_api_key" in error_msg.lower():
             return {
-                "response": "⚠️ **API Key Error**: The configured Gemini API key appears to be invalid or lacks permission. Please verify your `GEMINI_API_KEY` in `backend/.env`.",
+                "response": "⚠️ **API Key Error**: The configured AI API key appears to be invalid or lacks permission. Please verify your `GROQ_API_KEY` in `backend/.env` or Render environment variables.",
                 "model": "auth_error"
             }
         
-        if "429" in error_msg or "quota" in error_msg.lower():
+        if "429" in error_msg or "quota" in error_msg.lower() or "rate_limit" in error_msg.lower():
             return {
-                "response": "⚠️ **Quota Exceeded**: Your Gemini API key has reached its current limit or quota. Please check your Google AI Studio dashboard or try again later.\n\nReturning to Demo Mode for now...",
+                "response": "⚠️ **Quota Exceeded**: Your AI API key has reached its current rate limit or quota. Please try again shortly.",
                 "model": "quota_error"
             }
         
-        raise HTTPException(status_code=500, detail=f"Gemini API Error: {error_msg}")
+        raise HTTPException(status_code=500, detail=f"AI API Error: {error_msg}")
 
 
 class StaffCreate(BaseModel):
@@ -1318,7 +1339,7 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT", "8000"))
     print(f"🏥 MedGuard AI Backend starting on http://{host}:{port}")
     print(f"📚 API Docs: http://localhost:{port}/docs")
-    print(f"🤖 Gemini: {'✅ configured' if GEMINI_AVAILABLE else '⚠️  not configured (demo mode)'}")
+    print(f"🤖 AI ({AI_PROVIDER or 'demo'}): {'✅ configured' if AI_AVAILABLE else '⚠️  not configured (demo mode)'}")
     uvicorn.run("main:app", host=host, port=port, reload=True)
 
 # ─── Hospital 5-Year History ─────────────────────────────────────────────────
@@ -1474,33 +1495,29 @@ class AppointmentResponse(BaseModel):
 
 @app.post("/api/appointments/extract", response_model=AppointmentExtractResponse)
 async def extract_appointment_info(req: AppointmentExtractRequest):
-    """Use Gemini to extract structured appointment info from natural language."""
-    if not GEMINI_AVAILABLE or gemini_model is None:
-        # Fallback for demo mode
+    """Use AI to extract structured appointment info from natural language."""
+    if not AI_AVAILABLE:
         msg = req.message.lower()
         res = AppointmentExtractResponse()
-        
-        # Simple keyword matching for demo
-        if "cardio" in msg: res.specialization = "Cardiology"
-        elif "derm" in msg: res.specialization = "Dermatology"
-        elif "ortho" in msg: res.specialization = "Orthopedics"
-        
+        if "cardio" in msg:
+            res.specialization = "Cardiology"
+        elif "derm" in msg:
+            res.specialization = "Dermatology"
+        elif "ortho" in msg:
+            res.specialization = "Orthopedics"
         if "dr. " in msg:
-            # Very basic extraction for demo "dr. smith"
             res.doctor_name = "dr. " + msg.split("dr. ")[1].split(" ")[0].capitalize()
-        
-        # Mock date/time extraction for demo
         if "tomorrow" in msg:
             tomorrow = datetime.date.today() + datetime.timedelta(days=1)
             res.date = tomorrow.isoformat()
-        
-        if not res.specialization: res.missing_fields.append("specialization")
-        if not res.date: res.missing_fields.append("date")
-        if not res.time: res.missing_fields.append("time")
-        
+        if not res.specialization:
+            res.missing_fields.append("specialization")
+        if not res.date:
+            res.missing_fields.append("date")
+        if not res.time:
+            res.missing_fields.append("time")
         return res
 
-    # Gemini prompt for structured extraction
     current_date = datetime.date.today().isoformat()
     prompt = f"""You are an intelligent hospital appointment booking assistant.
 Your job is ONLY to extract structured booking information from user messages.
@@ -1523,33 +1540,15 @@ Return ONLY JSON in this exact format:
 If any fields are missing, list them in "missing_fields".
 User Message: "{req.message}"
 """
-    if not GEMINI_AVAILABLE or gemini_model is None:
-        # Fallback for demo mode
-        msg = req.message.lower()
-        res = {
-            "specialization": "General",
-            "doctor_name": None,
-            "date": datetime.datetime.now().strftime("%Y-%m-%d"),
-            "time": "10:00",
-            "missing_fields": ["specialization", "doctor_name", "date", "time"]
-        }
-        if "cardio" in msg: res["specialization"] = "Cardiology"
-        elif "ortho" in msg: res["specialization"] = "Orthopedics"
-        elif "derm" in msg: res["specialization"] = "Dermatology"
-        return res
 
     try:
-        response = gemini_model.generate_content(prompt)
-        # Parse JSON from response.text
-        text = response.text.strip()
-        # Clean up in case Gemini wraps in ```json ... ```
-        if text.startswith("```json"):
-            text = text.replace("```json", "", 1).replace("```", "", 1).strip()
-        elif text.startswith("```"):
-            text = text.replace("```", "", 2).strip()
-        
-        data = json.loads(text)
-        return data
+        resp_text, _ = await generate_ai_text([{"role": "user", "content": prompt}], temperature=0.1)
+        resp_text = resp_text.strip()
+        if resp_text.startswith("```json"):
+            resp_text = resp_text.replace("```json", "", 1).replace("```", "", 1).strip()
+        elif resp_text.startswith("```"):
+            resp_text = resp_text.replace("```", "", 2).strip()
+        return json.loads(resp_text)
     except Exception as e:
         print(f"Extraction Error: {e}")
         return {
@@ -1557,7 +1556,7 @@ User Message: "{req.message}"
             "doctor_name": None,
             "date": datetime.datetime.now().strftime("%Y-%m-%d"),
             "time": "10:00",
-            "missing_fields": ["specialization", "doctor_name", "date", "time"]
+            "missing_fields": ["specialization", "doctor_name", "date", "time"],
         }
 
 @app.post("/api/appointments", response_model=AppointmentResponse)
@@ -1652,9 +1651,11 @@ def get_appointment_details(appt_id: int, db: Session = Depends(get_db), current
         "patient_gender": patient.gender if patient else None,
         "date": appt.date,
         "time": appt.time,
+        "hospital_name": appt.hospital_name,
         "specialization": appt.specialization,
         "doctor_name": appt.doctor_name,
         "status": appt.status,
+        "follow_up_date": appt.follow_up_date,
         "created_at": appt.created_at
     }
 
@@ -1777,12 +1778,41 @@ async def save_prescription(
 @app.get("/api/prescriptions/appointment/{appt_id}")
 def get_prescription_by_appointment(appt_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(auth.get_current_user)):
     """Fetch full prescription details for an appointment."""
-    prescription = db.query(models.Prescription).filter(models.Prescription.appointment_id == appt_id).first()
+    target_appt_id = appt_id
+    prescription = (
+        db.query(models.Prescription)
+        .filter(models.Prescription.appointment_id == target_appt_id)
+        .order_by(models.Prescription.id.desc())
+        .first()
+    )
+
+    # If this is a follow-up appointment without its own prescription yet, check the original appointment
     if not prescription:
+        appt = db.query(models.Appointment).filter(models.Appointment.id == appt_id).first()
+        if appt and appt.raw_message:
+            match = re.search(r"Follow-up for appointment #(\d+)", appt.raw_message)
+            if match:
+                parent_id = int(match.group(1))
+                parent_rx = (
+                    db.query(models.Prescription)
+                    .filter(models.Prescription.appointment_id == parent_id)
+                    .order_by(models.Prescription.id.desc())
+                    .first()
+                )
+                if parent_rx:
+                    prescription = parent_rx
+                    target_appt_id = parent_id
+
+    reports = db.query(models.PatientReport).filter(models.PatientReport.appointment_id == target_appt_id).all()
+    if not prescription and not reports:
         raise HTTPException(status_code=404, detail="Prescription not found")
-    
-    medicines = db.query(models.PrescriptionMedicine).filter(models.PrescriptionMedicine.prescription_id == prescription.id).all()
-    reports = db.query(models.PatientReport).filter(models.PatientReport.appointment_id == appt_id).all()
+
+    medicines = (
+        db.query(models.PrescriptionMedicine)
+        .filter(models.PrescriptionMedicine.prescription_id == prescription.id)
+        .all()
+        if prescription else []
+    )
     
     return {
         "prescription": {
@@ -1790,7 +1820,7 @@ def get_prescription_by_appointment(appt_id: int, db: Session = Depends(get_db),
             "notes": prescription.notes,
             "follow_up_days": prescription.follow_up_days,
             "created_at": prescription.created_at
-        },
+        } if prescription else None,
         "medicines": [
             {
                 "name": m.medicine_name,
@@ -2100,3 +2130,33 @@ async def upload_user_report(
             db.refresh(r)
             
     return {"message": f"Successfully uploaded {len(saved_reports)} report(s)."}
+
+# -------------------------------------------------------------------
+# FILE SERVING (Uploaded Reports & Medical History)
+# -------------------------------------------------------------------
+
+def _resolve_upload_file(file_path: str) -> str:
+    clean_rel = file_path.lstrip("/\\")
+    upload_root = os.path.realpath(UPLOAD_DIR)
+    candidates = [
+        os.path.join(UPLOAD_DIR, clean_rel),
+        os.path.join(UPLOAD_DIR, "reports", clean_rel),
+    ]
+    for candidate in candidates:
+        real_candidate = os.path.realpath(candidate)
+        if (real_candidate == upload_root or real_candidate.startswith(upload_root + os.sep)) and os.path.isfile(real_candidate):
+            return real_candidate
+    raise HTTPException(status_code=404, detail="File not found")
+
+
+@app.get("/api/files/{file_path:path}")
+def serve_uploaded_file(file_path: str):
+    """Serve uploaded patient reports and medical history files."""
+    return FileResponse(_resolve_upload_file(file_path))
+
+
+@app.get("/uploads/{file_path:path}")
+def serve_legacy_upload_file(file_path: str):
+    """Serve uploaded files via legacy /uploads path."""
+    return FileResponse(_resolve_upload_file(file_path))
+

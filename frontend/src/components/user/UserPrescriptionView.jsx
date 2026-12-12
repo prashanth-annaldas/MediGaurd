@@ -17,6 +17,7 @@ export default function UserPrescriptionView() {
     const [loading, setLoading] = useState(true);
     const [data, setData] = useState(null);
     const [appointment, setAppointment] = useState(null);
+    const [notFound, setNotFound] = useState(false);
     const [error, setError] = useState(null);
 
     useEffect(() => {
@@ -40,7 +41,11 @@ export default function UserPrescriptionView() {
             const rxRes = await fetch(`${API_URL}/api/prescriptions/appointment/${appointmentId}`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
-            if (!rxRes.ok) throw new Error('Prescription details not found');
+            if (rxRes.status === 404) {
+                setNotFound(true);
+                return;
+            }
+            if (!rxRes.ok) throw new Error('Failed to load prescription details');
             const rxData = await rxRes.json();
             setData(rxData);
 
@@ -52,7 +57,26 @@ export default function UserPrescriptionView() {
     };
 
     if (loading) {
+        if (notFound) {
         return (
+            <Layout title="Prescription">
+                <div className="max-w-4xl mx-auto py-12 px-4 text-center">
+                    <Clipboard className="w-16 h-16 text-teal-500/70 mx-auto mb-4" />
+                    <h2 className="text-2xl font-bold text-[var(--text-primary)]">No Prescription Issued Yet</h2>
+                    <p className="text-[var(--text-muted)] mt-2">
+                        {appointment?.doctor_name
+                            ? `Dr. ${appointment.doctor_name} has not added a prescription or report for this appointment yet.`
+                            : 'The doctor has not added a prescription or report for this appointment yet.'}
+                    </p>
+                    <button onClick={() => navigate('/user/appointments')} className="mt-6 btn-primary px-6 py-2 rounded-xl">
+                        Back to Appointments
+                    </button>
+                </div>
+            </Layout>
+        );
+    }
+
+    return (
             <Layout title="Prescription">
                 <div className="flex justify-center items-center h-[60vh]">
                     <Loader2 className="w-10 h-10 animate-spin text-teal-500" />
@@ -62,12 +86,50 @@ export default function UserPrescriptionView() {
     }
 
     if (error) {
+        if (notFound) {
         return (
+            <Layout title="Prescription">
+                <div className="max-w-4xl mx-auto py-12 px-4 text-center">
+                    <Clipboard className="w-16 h-16 text-teal-500/70 mx-auto mb-4" />
+                    <h2 className="text-2xl font-bold text-[var(--text-primary)]">No Prescription Issued Yet</h2>
+                    <p className="text-[var(--text-muted)] mt-2">
+                        {appointment?.doctor_name
+                            ? `Dr. ${appointment.doctor_name} has not added a prescription or report for this appointment yet.`
+                            : 'The doctor has not added a prescription or report for this appointment yet.'}
+                    </p>
+                    <button onClick={() => navigate('/user/appointments')} className="mt-6 btn-primary px-6 py-2 rounded-xl">
+                        Back to Appointments
+                    </button>
+                </div>
+            </Layout>
+        );
+    }
+
+    return (
             <Layout title="Prescription">
                 <div className="max-w-4xl mx-auto py-12 px-4 text-center">
                     <AlertCircle className="w-16 h-16 text-red-500 mx-auto mb-4" />
                     <h2 className="text-2xl font-bold text-[var(--text-primary)]">Error Loading Prescription</h2>
                     <p className="text-[var(--text-muted)] mt-2">{error}</p>
+                    <button onClick={() => navigate('/user/appointments')} className="mt-6 btn-primary px-6 py-2 rounded-xl">
+                        Back to Appointments
+                    </button>
+                </div>
+            </Layout>
+        );
+    }
+
+    if (notFound) {
+        return (
+            <Layout title="Prescription">
+                <div className="max-w-4xl mx-auto py-12 px-4 text-center">
+                    <Clipboard className="w-16 h-16 text-teal-500/70 mx-auto mb-4" />
+                    <h2 className="text-2xl font-bold text-[var(--text-primary)]">No Prescription Issued Yet</h2>
+                    <p className="text-[var(--text-muted)] mt-2">
+                        {appointment?.doctor_name
+                            ? `Dr. ${appointment.doctor_name} has not added a prescription or report for this appointment yet.`
+                            : 'The doctor has not added a prescription or report for this appointment yet.'}
+                    </p>
                     <button onClick={() => navigate('/user/appointments')} className="mt-6 btn-primary px-6 py-2 rounded-xl">
                         Back to Appointments
                     </button>
@@ -103,37 +165,41 @@ export default function UserPrescriptionView() {
                                 <div>
                                     <h4 className="text-xs font-semibold uppercase tracking-widest text-teal-500 mb-2">Clinical Notes & Observations</h4>
                                     <div className="bg-navy-900/40 border border-navy-700 rounded-2xl p-4 text-[var(--text-secondary)] leading-relaxed whitespace-pre-wrap italic">
-                                        "{data.prescription.notes}"
+                                        {data?.prescription?.notes ? `"${data.prescription.notes}"` : 'No clinical notes recorded.'}
                                     </div>
                                 </div>
 
                                 <div>
                                     <h4 className="text-xs font-semibold uppercase tracking-widest text-teal-500 mb-3">Prescribed Medicines</h4>
-                                    <div className="space-y-3">
-                                        {data.medicines.map((med, idx) => (
-                                            <div key={idx} className="p-4 rounded-xl bg-navy-900/40 border border-navy-700 flex justify-between items-center group hover:border-teal-500/30 transition-all">
-                                                <div>
-                                                    <h5 className="font-bold text-[var(--text-primary)] group-hover:text-teal-400 transition-colors">{med.name}</h5>
-                                                    <p className="text-sm text-[var(--text-muted)]">{med.dose}</p>
+                                    {(!data?.medicines || data.medicines.length === 0) ? (
+                                        <p className="text-sm text-[var(--text-muted)] italic">No medicines prescribed.</p>
+                                    ) : (
+                                        <div className="space-y-3">
+                                            {data.medicines.map((med, idx) => (
+                                                <div key={idx} className="p-4 rounded-xl bg-navy-900/40 border border-navy-700 flex justify-between items-center group hover:border-teal-500/30 transition-all">
+                                                    <div>
+                                                        <h5 className="font-bold text-[var(--text-primary)] group-hover:text-teal-400 transition-colors">{med.name}</h5>
+                                                        <p className="text-sm text-[var(--text-muted)]">{med.dose}</p>
+                                                    </div>
+                                                    <div className="flex gap-2">
+                                                        {['morning', 'afternoon', 'night'].map(time => (
+                                                            <div key={time} className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border shadow-sm ${med[time]
+                                                                ? 'bg-teal-500/10 text-teal-400 border-teal-500/30'
+                                                                : 'bg-navy-800 text-gray-600 border-navy-700'}`}>
+                                                                {time.charAt(0)}
+                                                            </div>
+                                                        ))}
+                                                    </div>
                                                 </div>
-                                                <div className="flex gap-2">
-                                                    {['morning', 'afternoon', 'night'].map(time => (
-                                                        <div key={time} className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border shadow-sm ${med[time]
-                                                            ? 'bg-teal-500/10 text-teal-400 border-teal-500/30'
-                                                            : 'bg-navy-800 text-gray-600 border-navy-700'}`}>
-                                                            {time.charAt(0)}
-                                                        </div>
-                                                    ))}
-                                                </div>
-                                            </div>
-                                        ))}
-                                    </div>
+                                            ))}
+                                        </div>
+                                    )}
                                 </div>
                             </div>
                         </div>
 
                         {/* Reports Section */}
-                        {data.reports.length > 0 && (
+                        {data?.reports?.length > 0 && (
                             <div className="glass-card p-6">
                                 <h2 className="text-lg font-bold text-[var(--text-primary)] mb-4 flex items-center gap-2">
                                     <FileText className="text-teal-400" size={20} /> Associated Reports
@@ -142,7 +208,7 @@ export default function UserPrescriptionView() {
                                     {data.reports.map((report, idx) => (
                                         <a
                                             key={idx}
-                                            href={`http://localhost:8000/uploads/reports/${report.file_path}`}
+                                            href={`${API_URL}/api/files/${report.file_path}`}
                                             target="_blank"
                                             rel="noreferrer"
                                             className="flex items-center justify-between p-3 rounded-xl bg-navy-900/40 border border-navy-700 hover:border-teal-500/30 group transition-all"
@@ -199,13 +265,15 @@ export default function UserPrescriptionView() {
                                 <div className="flex justify-between text-sm py-2">
                                     <span className="text-[var(--text-muted)]">Prescribed On</span>
                                     <span className="text-[var(--text-primary)] font-medium">
-                                        {new Date(data.prescription.created_at).toLocaleDateString()}
+                                        {data?.prescription?.created_at
+                                            ? new Date(data.prescription.created_at).toLocaleDateString()
+                                            : 'N/A'}
                                     </span>
                                 </div>
                             </div>
                         </div>
 
-                        {data.prescription.follow_up_days && (
+                        {data?.prescription?.follow_up_days && (
                             <div className="bg-teal-500/10 border border-teal-500/20 rounded-2xl p-6 relative overflow-hidden group">
                                 <div className="flex items-start gap-4 relative z-10">
                                     <div className="w-10 h-10 bg-teal-500/20 rounded-xl flex items-center justify-center text-teal-400 shrink-0">
