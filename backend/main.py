@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from dotenv import load_dotenv
 
 from database import engine, Base, get_db
+from schema_sync import sync_schema
 import models
 import auth
 import ml_model
@@ -46,8 +47,9 @@ try:
 except Exception as e:
     print(f"❌ Failed to load disease prediction model: {e}")
 
-# Create tables
+# Create tables and safely synchronize any missing columns on existing tables
 Base.metadata.create_all(bind=engine)
+sync_schema(engine, Base)
 
 app = FastAPI(
     title="MedGuard AI Backend",
@@ -1640,6 +1642,8 @@ def get_appointment_details(appt_id: int, db: Session = Depends(get_db), current
     appt = db.query(models.Appointment).filter(models.Appointment.id == appt_id).first()
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
+    if current_user.role == "USER" and appt.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to access this appointment")
     
     patient = db.query(models.Patient).filter(models.Patient.full_name == appt.patient_name).first()
     
@@ -1778,6 +1782,10 @@ async def save_prescription(
 @app.get("/api/prescriptions/appointment/{appt_id}")
 def get_prescription_by_appointment(appt_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(auth.get_current_user)):
     """Fetch full prescription details for an appointment."""
+    appt_record = db.query(models.Appointment).filter(models.Appointment.id == appt_id).first()
+    if appt_record and current_user.role == "USER" and appt_record.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to access this prescription")
+
     target_appt_id = appt_id
     prescription = (
         db.query(models.Prescription)
