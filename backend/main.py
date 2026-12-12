@@ -256,27 +256,80 @@ else:
     print("⚠️ MedGuard AI: No valid GROQ_API_KEY or GEMINI_API_KEY found. Running in demo mode.")
 
 
+_GROQ_PREFERRED_MODELS = [
+    "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-70b-versatile",
+    "llama3-70b-8192",
+    "llama3-8b-8192",
+    "mixtral-8x7b-32768",
+    "gemma2-9b-it",
+]
+
+
+async def _discover_groq_models(client: httpx.AsyncClient) -> list[str]:
+    """Fetch available chat-capable Groq models for the configured API key."""
+    resp = await client.get(
+        "https://api.groq.com/openai/v1/models",
+        headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+    )
+    if resp.status_code != 200:
+        return []
+    models_data = resp.json().get("data", [])
+    skip_tokens = ("whisper", "tts", "playai", "orpheus", "guard", "safeguard", "distil")
+    available = [
+        m["id"]
+        for m in models_data
+        if m.get("id") and m.get("active", True) and not any(tok in m["id"].lower() for tok in skip_tokens)
+    ]
+    ordered = [m for m in _GROQ_PREFERRED_MODELS if m in available]
+    for m in available:
+        if m not in ordered:
+            ordered.append(m)
+    return ordered
+
+
 async def generate_ai_text(messages: list[dict], temperature: float = 0.3) -> tuple[str, str]:
     """Call the configured AI provider (Groq or Gemini) and return (text, model_name)."""
+    global GROQ_MODEL
     if AI_PROVIDER == "groq":
+        headers = {
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json",
+        }
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {GROQ_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": GROQ_MODEL,
-                    "messages": messages,
-                    "temperature": temperature,
-                },
-            )
-            if resp.status_code != 200:
-                raise RuntimeError(f"Groq API error {resp.status_code}: {resp.text}")
-            data = resp.json()
-            text_out = data["choices"][0]["message"]["content"]
-            return text_out, GROQ_MODEL
+            candidates = [GROQ_MODEL]
+            tried = set()
+            last_error = None
+            idx = 0
+            while idx < len(candidates):
+                model_id = candidates[idx]
+                idx += 1
+                if model_id in tried:
+                    continue
+                tried.add(model_id)
+                resp = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model_id,
+                        "messages": messages,
+                        "temperature": temperature,
+                    },
+                )
+                if resp.status_code == 200:
+                    GROQ_MODEL = model_id
+                    data = resp.json()
+                    text_out = data["choices"][0]["message"]["content"]
+                    return text_out, model_id
+                last_error = f"Groq API error {resp.status_code}: {resp.text}"
+                if resp.status_code == 404 and "model_not_found" in resp.text:
+                    if len(candidates) == 1:
+                        discovered = await _discover_groq_models(client)
+                        candidates.extend(m for m in discovered if m not in tried)
+                    continue
+                raise RuntimeError(last_error)
+            raise RuntimeError(last_error or "No accessible Groq chat model found")
 
     if AI_PROVIDER == "gemini" and gemini_model is not None:
         contents = []
